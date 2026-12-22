@@ -1,0 +1,106 @@
+#!/bin/bash
+# Build BAR-for-Mac.dmg, the one file Mac friends need. Needs Xcode or Apple's command line tools.
+set -euo pipefail
+cd "$(dirname "$0")"
+OUT="$(cd .. && pwd)/build"
+APP="Beyond All Reason.app"
+VERSION=$(date +%Y%m%d.%H%M)
+mkdir -p "$OUT/cache"
+WORK=$(mktemp -d "$OUT/work.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+fetch() { # <url> <sha256>: download once, check it, print where it is
+	local file="$OUT/cache/${1##*/}"
+	[ -f "$file" ] || curl -fL# -o "$file" "$1"
+	if ! echo "$2  $file" | shasum -a 256 -c --status; then
+		rm "$file"
+		echo "${1##*/} does not match its checksum" >&2
+		return 1
+	fi
+	echo "$file"
+}
+
+echo "Packing Python, 7-Zip and the bar script"
+PYTHON=$(fetch "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz" d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8)
+SEVENZIP=$(fetch "https://www.7-zip.org/a/7z2301-mac.tar.xz" 343eae9ccbbd8f68320adaaa3c87e0244cf39fad0fbec6b9d2cd3e5b0f8a5fbf)
+mkdir -p "$WORK/unpacked" "$WORK/tools/bin" "$WORK/tools/lib"
+tar -xzf "$PYTHON" -C "$WORK/unpacked"
+tar -xf "$SEVENZIP" -C "$WORK/unpacked" 7zz License.txt
+cp "$WORK/unpacked/python/bin/python3.13" "$WORK/tools/bin/python3"
+rsync -a --exclude test --exclude idlelib --exclude tkinter --exclude turtledemo --exclude ensurepip \
+	--exclude site-packages --exclude pydoc_data --exclude unittest --exclude 'config-*' --exclude _pyrepl \
+	--exclude '_tkinter*' --exclude __pycache__ "$WORK/unpacked/python/lib/python3.13" "$WORK/tools/lib/"
+lipo "$WORK/unpacked/7zz" -thin arm64 -output "$WORK/tools/7zz"
+cp "$WORK/unpacked/License.txt" "$WORK/tools/7zz-license.txt"
+cp ../bar "$WORK/tools/bar"
+
+echo "Building the app"
+CONTENTS="$WORK/$APP/Contents"
+mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources" "$WORK/AppIcon.iconset"
+# Without the name of whoever builds this
+tar --uid 0 --gid 0 --uname "" --gname "" --no-mac-metadata -czf "$CONTENTS/Resources/tools.tgz" -C "$WORK/tools" .
+swiftc -module-cache-path "$OUT/cache/modules" -swift-version 5 -parse-as-library -O \
+	-target arm64-apple-macos26.0 App.swift -o "$CONTENTS/MacOS/launcher"
+swiftc -module-cache-path "$OUT/cache/modules" art.swift -o "$WORK/art"
+"$WORK/art" "$WORK/AppIcon.iconset"
+mv "$WORK/AppIcon.iconset"/background* "$WORK/"
+iconutil -c icns "$WORK/AppIcon.iconset" -o "$CONTENTS/Resources/AppIcon.icns"
+cat > "$CONTENTS/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>CFBundleIdentifier</key><string>local.bar-metal.launcher</string>
+	<key>CFBundleName</key><string>Beyond All Reason</string>
+	<key>CFBundleExecutable</key><string>launcher</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>$VERSION</string>
+	<key>CFBundleVersion</key><string>$VERSION</string>
+	<key>LSMinimumSystemVersion</key><string>26.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.strategy-games</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSLocalNetworkUsageDescription</key><string>Needed to join LAN matches that a friend hosts.</string>
+	<key>CFBundleDocumentTypes</key><array><dict>
+		<key>CFBundleTypeName</key><string>BAR LAN match</string>
+		<key>CFBundleTypeRole</key><string>Viewer</string>
+		<key>LSHandlerRank</key><string>Owner</string>
+		<key>LSItemContentTypes</key><array><string>local.bar-metal.match</string></array>
+	</dict></array>
+	<key>UTExportedTypeDeclarations</key><array><dict>
+		<key>UTTypeIdentifier</key><string>local.bar-metal.match</string>
+		<key>UTTypeDescription</key><string>BAR LAN match</string>
+		<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+		<key>UTTypeTagSpecification</key><dict>
+			<key>public.filename-extension</key><array><string>barmatch</string></array>
+		</dict>
+	</dict></array>
+</dict></plist>
+EOF
+plutil -lint -s "$CONTENTS/Info.plist"
+# Without a paid Apple developer certificate this signature only proves that the app is intact. macOS needs at
+# least that before it offers "Open Anyway".
+codesign --force --sign - "$WORK/$APP"
+
+echo "Building the disk image"
+if [ ! -x "$OUT/cache/venv/bin/dmgbuild" ]; then
+	python3 -m venv "$OUT/cache/venv"
+	"$OUT/cache/venv/bin/pip" -q install --disable-pip-version-check dmgbuild==2.0.0
+fi
+tiffutil -cathidpicheck "$WORK/background.png" "$WORK/background@2x.png" -out "$WORK/background.tiff" 2>/dev/null
+cat > "$WORK/settings.py" <<EOF
+files = ["$WORK/$APP"]
+icon_locations = {"$APP": (125, 150)}
+background = "$WORK/background.tiff"
+window_rect = ((300, 300), (640, 340))
+icon_size = 128
+text_size = 13
+format = "ULFO"
+EOF
+"$OUT/cache/venv/bin/dmgbuild" -s "$WORK/settings.py" "Beyond All Reason" "$WORK/new.dmg" >/dev/null
+# Check the app as friends get it. With a broken signature macOS refuses to open it at all.
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$WORK/mounted" "$WORK/new.dmg"
+codesign --verify --deep --strict "$WORK/mounted/$APP" && VALID=1 || VALID=
+hdiutil detach -quiet "$WORK/mounted"
+[ -n "$VALID" ]
+mv "$WORK/new.dmg" "$OUT/BAR-for-Mac.dmg"
+echo "Done: $OUT/BAR-for-Mac.dmg ($(du -h "$OUT/BAR-for-Mac.dmg" | cut -f1 | tr -d ' ')B)"

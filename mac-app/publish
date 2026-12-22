@@ -1,0 +1,25 @@
+#!/bin/bash
+# Publish the installer and the script as the newest GitHub release: mac-app/publish ["what changed"]
+# Every app that is out there switches to this script the next time it starts, so try it first.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+URL=$(sed -n 's/^UPDATE_URL = "\(.*\)"$/\1/p' bar)
+REPO=$(echo "$URL" | sed 's#https://github.com/\([^/]*/[^/]*\)/.*#\1#')
+if [ -n "$(git status --porcelain)" ]; then
+	echo "Commit your changes first." >&2
+	exit 1
+fi
+if ! gh api "repos/$REPO/commits/$(git rev-parse HEAD)" --silent 2>/dev/null; then
+	echo "Push your commits to $REPO first." >&2
+	exit 1
+fi
+./mac-app/build
+TAG="v$(date +%Y.%m.%d.%H%M)"
+gh release create "$TAG" build/BAR-for-Mac.dmg bar --repo "$REPO" --target "$(git rev-parse HEAD)" --latest \
+	--title "$TAG" --notes "${1:-Fixes and updates}"
+for _ in 1 2 3 4 5; do
+	curl -fsSL "$URL" | cmp -s - bar && echo "Published. Every app gets this script from now on." && exit 0
+	sleep 3
+done
+echo "The release is there, but $URL does not serve this script yet. Check the release page." >&2
+exit 1

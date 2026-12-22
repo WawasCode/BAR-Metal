@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Run Beyond All Reason natively on an Apple Silicon Mac, and host LAN games.
+
+Without a command it shows a menu.
+"""
+import argparse
+import base64
+import gzip
+import hashlib
+import ipaddress
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+HOME = Path(os.environ.get("BAR_HOME") or Path.home() / "Library/Application Support/BAR-Metal")
+PORT = 8452  # the engine's default
+
+# BAR's own launcher reads this: live engine version, settings, download servers.
+CONFIG_URL = "https://launcher-config.beyondallreason.dev/config.json"
+# BAR publishes no Mac engine. These are Tom J Nowell's builds of the official
+# releases plus the macOS work in beyond-all-reason/RecoilEngine#3271.
+BUILDS_URL = "https://hub.coilbox.org/api/v1/engines"
+TESTED_BUILD = {
+    "version": "2026.09.03",
+    "sha256": "5d86efaff2b136722c51398f59c2537a7dd11ea71fef33cff66aa720882a3e8a",
+    "sources": ["https://jj.darkstars.co.uk/engines/recoil_2026.09.03_arm64-macos.7z"],
+}
+# The Mac app gets the newest version of this script here. mac-app/publish puts it there.
+UPDATE_URL = "https://github.com/WawasCode/BAR-Metal/releases/latest/download/bar"
+# p7zip and macOS's bsdtar both unpack the engine's ARM64 binaries corrupted, so use 7-Zip itself.
+SEVENZIP_URL = "https://www.7-zip.org/a/7z2301-mac.tar.xz"
+SEVENZIP_SHA256 = "343eae9ccbbd8f68320adaaa3c87e0244cf39fad0fbec6b9d2cd3e5b0f8a5fbf"
+
+# Pixels per screen point. The engine's default of 2 is sharp but far too slow: on an M3, a battle on
+# Supreme Isthmus runs at 34 fps with 1.5 and 54 fps with 1.
+MAC_SETTINGS = {"MacRenderScale": 1}
+# BAR's defaults for these are made for its own servers. On a Mac that hosts they would drop friends after
+# 10 silent seconds and refuse everyone who wants to rejoin. A slow PC is silent for longer than that when
+# it checks a new game version, so allow 5 minutes. A friend can rejoin 5 seconds after dropping out.
+HOST_SETTINGS = {"InitialNetworkTimeout": 300, "ReconnectTimeout": 5}
+
+# Exit codes from the engine's SpringExitCode.h, cut down to one byte. Anything else is a crash.
+ENDINGS = {
+    233: "Could not reach the host. Is the match open, and are you both on the same network?",
+    23: "Someone in this match got out of sync, so not everyone saw the same battle.",
+}
+
+COLORS = ["0.0 0.32 1.0", "1.0 0.06 0.02", "0.05 0.9 0.2", "1.0 0.85 0.1", "0.98 0.4 0.0", "0.6 0.2 0.95",
+          "0.0 0.8 0.85", "1.0 0.45 0.75", "0.6 0.75 0.2", "0.55 0.35 0.2", "0.75 0.75 0.75", "0.1 0.5 0.4"]
+
+
+# --- downloads -------------------------------------------------------------
+
+def curl(url, out=None, tries=4):
+    """Fetch a URL. Returns the bytes, or writes them to `out` with a progress bar."""
+    cmd = ["curl", "-fL", "--connect-timeout", "10"]
+    if out is None:
+        return subprocess.run(cmd + ["--max-time", "10", "--retry", str(tries - 1), "-sS", url], check=True,
+                              stdout=subprocess.PIPE).stdout
+    for _ in range(tries):  # if the connection drops or stalls for 20 seconds, continue where it stopped
+        if subprocess.run(cmd + ["-#", "-C", "-", "-y", "20", "-o", str(out), url]).returncode == 0:
+            return
+        time.sleep(2)
+    sys.exit(f"Could not download {url}\nCheck your internet connection and try again.")
+
+
+def check_sha256(path, expected):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        path.unlink()
+        sys.exit(f"{path.name} does not match its published checksum, so it was not installed.")
+
+
+def seven_zip():
+    bundled, tool = Path(__file__).with_name("7zz"), HOME / "tools/7zz"
+    if bundled.exists():  # the Mac app brings it along
+        return str(bundled)
+    if not tool.exists():
+        with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+            archive = Path(tmp) / "7z.tar.xz"
+            curl(SEVENZIP_URL, archive)
+            check_sha256(archive, SEVENZIP_SHA256)
+            subprocess.run(["tar", "-xf", str(archive), "-C", tmp, "7zz"], check=True)
+            tool.parent.mkdir(exist_ok=True)
+            shutil.move(str(Path(tmp) / "7zz"), str(tool))
+    return str(tool)
+
+
+def fetch_7z(url, sha256=None, tries=4):
+    """Download and unpack an archive. An interrupted download continues the next time."""
+    folder = HOME / "downloads"
+    folder.mkdir(exist_ok=True)
+    archive, unpacked = folder / url.rsplit("/", 1)[1], folder / "unpacked"
+    curl(url, archive, tries)
+    if sha256:
+        check_sha256(archive, sha256)
+    print("Unpacking")
+    shutil.rmtree(unpacked, ignore_errors=True)
+    code = subprocess.run([seven_zip(), "x", "-y", "-bso0", "-bsp1", f"-o{unpacked}", str(archive)]).returncode
+    archive.unlink()
+    if code:
+        sys.exit(f"{archive.name} was damaged on the way here. Please try again.")
+    return unpacked
+
+
+def launcher_config():
+    """BAR's launcher config, or the last copy when offline. Returns (config, linux setup)."""
+    cache = HOME / "launcher-config.json"
+    try:
+        data = curl(CONFIG_URL, tries=1 if cache.exists() else 4)
+        json.loads(data)
+        cache.write_bytes(data)
+    except (subprocess.CalledProcessError, ValueError):
+        if not cache.exists():
+            sys.exit("Can't reach BAR's servers. The first start needs an internet connection.")
+        print("Offline, so using what is already installed.")
+    config = json.loads(cache.read_text())
+    return config, next(s for s in config["setups"] if s["package"]["id"] == "manual-linux")
+
+
+# --- install ---------------------------------------------------------------
+
+BUILD_ID = "build.sha256"  # file in each engine folder that says which build it is
+
+
+def update_self():
+    """Inside the Mac app, switch to the newest release of this script before doing anything else."""
+    me = Path(__file__)
+    if not me.with_name("7zz").exists() or "BAR_UPDATED" in os.environ:
+        return
+    new = me.with_name("bar.new")
+    try:
+        code = subprocess.run(["curl", "-fsL", "--max-time", "10", UPDATE_URL], check=True,
+                              stdout=subprocess.PIPE).stdout
+        if code == me.read_bytes():
+            return
+        new.write_bytes(code)
+        # Whatever arrived has to run and be this script. A broken release would lock everyone out for good.
+        test = subprocess.run([sys.executable, "-I", "-B", str(new), "--help"], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return
+    if test.returncode or not test.stdout.startswith(b"usage: bar "):
+        return
+    new.replace(me)
+    os.environ["BAR_UPDATED"] = "1"
+    os.execv(sys.executable, [sys.executable, "-I", "-B", "-u", str(me), *sys.argv[1:]])
+
+
+def engine_dir(version):
+    return HOME / "engine" / f"recoil_{version}"
+
+
+def installed_engines():
+    return sorted(p.name[len("recoil_"):] for p in (HOME / "engine").glob("recoil_*"))
+
+
+def find_build(version):
+    """The Mac build of an engine version that is on offer now, or None."""
+    try:
+        builds = json.loads(curl(BUILDS_URL, tries=1 if engine_dir(version).exists() else 4))["engines"]
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+    return next((b for b in builds if b["version"] == version and b["platform"] == "arm64-macos"), None)
+
+
+def install_engine(build, tries=4):
+    print(f"Downloading the Mac engine {build['version']}")
+    unpacked = fetch_7z(build["sources"][0], build["sha256"], tries)
+    # A bad unpack leaves binaries that look fine and crash, so check every file.
+    for line in gzip.open(unpacked / "files.md5.gz", "rt"):
+        expected, name = line.split(maxsplit=1)
+        if hashlib.md5((unpacked / name.strip().lstrip("*")).read_bytes()).hexdigest() != expected:
+            sys.exit(f"The engine unpacked incorrectly ({name.strip()}), so it was not installed.")
+    try:
+        subprocess.run([str(unpacked / "spring"), "--version"], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        sys.exit(f"The new Mac engine {build['version']} does not start on this Mac, so it was not installed.")
+    (unpacked / BUILD_ID).write_text(build["sha256"])
+    folder = engine_dir(build["version"])
+    folder.parent.mkdir(exist_ok=True)
+    shutil.rmtree(folder, ignore_errors=True)
+    unpacked.rename(folder)
+
+
+def ensure_engine(live):
+    """Install or update the Mac build of BAR's engine. If there is none, use the newest engine that is here."""
+    folder, build = engine_dir(live), find_build(live)
+    if folder.exists():
+        # The same version sometimes gets a repaired build, like the desync fix of 19 December 2026.
+        known = folder / BUILD_ID
+        if build and not (known.exists() and known.read_text() == build["sha256"]) and not bar_is_open():
+            try:
+                install_engine(build, tries=1)
+            except SystemExit as problem:
+                print(f"{problem}\nKeeping the engine that is already here.")
+        return live
+    if not build and live == TESTED_BUILD["version"]:
+        build = TESTED_BUILD
+    if build:
+        install_engine(build)
+        return live
+    if not installed_engines():
+        install_engine(TESTED_BUILD)
+    newest = installed_engines()[-1]
+    print(f"\n!! BAR runs engine {live}, this Mac has {newest}. Skirmish works, but you can only\n"
+          f"!! play with people who also have engine {newest}.\n")
+    return newest
+
+
+def download(version, setup, games=(), maps=()):
+    """Fetch games and maps with BAR's downloader. Skips what is already there."""
+    cmd = [str(engine_dir(version) / "pr-downloader"), "--filesystem-writepath", str(HOME)]
+    for game in games:
+        cmd += ["--download-game", game]
+    for name in maps:
+        cmd += ["--download-map", name]
+    with open(HOME / "download.log", "w") as log, \
+         subprocess.Popen(cmd, env={**os.environ, **setup["env_variables"]}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        try:
+            for line in process.stdout:
+                log.write(line)
+                progress = re.match(r"\[Progress\] +(\d+%).*/(\d+)", line)
+                if progress and int(progress[2]) > 1_000_000:  # the many tiny files would only make it flicker
+                    print(f"\r{progress[1]:>5}", end="", flush=True)
+        except BaseException:
+            process.kill()
+            raise
+    print("\r     \r", end="", flush=True)
+    return process.returncode == 0
+
+
+def write_settings(config, setup, hosting):
+    """Same rules as BAR's launcher: add missing defaults, force its overrides, keep the rest."""
+    for name, content in config["json_files"].items():
+        (HOME / name).write_text(json.dumps(content, indent=2))
+    path = HOME / "springsettings.cfg"
+    defaults = {**config["default_springsettings"], **MAC_SETTINGS}
+    network = HOST_SETTINGS if hosting else {k: v for k, v in defaults.items() if k in HOST_SETTINGS}
+    forced = {**network, **setup["launch"]["springsettings"]}
+    lines = path.read_text().splitlines() if path.exists() else []
+    lines = [line for line in lines if line.split("=")[0].strip() not in forced]
+    have = {line.split("=")[0].strip() for line in lines}
+    lines += [f"{k} = {v}" for k, v in {**defaults, **forced}.items() if k not in have]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def prepare(version=None, hosting=False):
+    """Install or update everything. Returns (engine version, linux setup)."""
+    if platform.machine() != "arm64" or int(platform.mac_ver()[0].split(".")[0]) < 26:
+        sys.exit("This needs an Apple Silicon Mac on macOS 26 or newer.")
+    HOME.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(HOME).free / 1e9
+    if free < 5 and not (HOME / "pool").exists():
+        sys.exit(f"BAR needs 5 GB of free disk space to install, and this Mac has {free:.1f} GB.")
+    config, setup = launcher_config()
+    version = ensure_engine(version or setup["launch"]["engine"][len("recoil_"):])
+    if not (HOME / "pool").exists():
+        print("Downloading BAR's game files (2.1 GB, only the first time)")
+        pack = next(r for r in setup["downloads"]["resources"] if r["destination"] == "pool")
+        fetch_7z(pack["url"]).rename(HOME / "pool")
+    print("Checking for game updates")
+    if not download(version, setup, setup["downloads"]["games"]) and not (HOME / "packages").exists():
+        sys.exit(f"Downloading the game failed. Details: {HOME / 'download.log'}")
+    write_settings(config, setup, hosting)
+    return version, setup
+
+
+# --- reading installed content ---------------------------------------------
+
+def rapid(tag):
+    """Look up a rapid tag like 'byar:test'. Returns (package hash, full name)."""
+    for index in HOME.glob(f"rapid/*/{tag.split(':')[0]}/versions.gz"):
+        for line in gzip.open(index, "rt"):
+            fields = line.rstrip("\n").split(",")
+            if fields[0] == tag:
+                return fields[1], fields[3]
+    sys.exit(f"{tag} is not installed. Run 'bar play' once while online.")
+
+
+def read_packaged(tag, wanted):
+    """Read one file out of a rapid package."""
+    data, i = gzip.open(HOME / "packages" / f"{rapid(tag)[0]}.sdp").read(), 0
+    while i < len(data):  # name length, name, md5, crc32, size
+        end = i + 1 + data[i]
+        if data[i + 1:end].decode().lower() == wanted:
+            md5 = data[end:end + 16].hex()
+            return gzip.open(HOME / "pool" / md5[:2] / f"{md5[2:]}.gz").read().decode()
+        i = end + 24
+    sys.exit(f"{wanted} is missing from {tag}.")
+
+
+def official_maps():
+    """BAR's map list: {name: (player count, start zone data)}."""
+    text = read_packaged("byar-chobby:test", "luamenu/configs/gameconfig/byar/mapdetails.lua")
+    maps = {}
+    for name, body in re.findall(r"^\['((?:[^'\\]|\\.)*)'\]=\{(.*)\}", text, re.M):
+        field = lambda key: (re.search(key + r"='([^']*)'", body) or [None, None])[1]
+        maps[name.replace("\\'", "'")] = field("PlayerCount"), field("StartboxesSet")
+    return maps
+
+
+def start_zones(blob, sides):
+    """Bounding box per side from BAR's start zone data, picked the way the game picks it."""
+    if not blob:
+        return None
+    options = json.loads(zlib.decompress(base64.urlsafe_b64decode(blob + "=" * (-len(blob) % 4))))
+    options = sorted(options.values(), key=lambda o: len(o["startboxes"]))
+    best = next((o for o in options if len(o["startboxes"]) >= sides), options[-1])
+    zones = []
+    for box in best["startboxes"][:sides]:
+        xs, ys = [p["x"] / 200 for p in box["poly"]], [p["y"] / 200 for p in box["poly"]]
+        zones.append({"StartRectLeft": min(xs), "StartRectTop": min(ys),
+                      "StartRectRight": max(xs), "StartRectBottom": max(ys)})
+    return zones
+
+
+# --- running ---------------------------------------------------------------
+
+def bar_is_open():
+    return subprocess.run(["pgrep", "-f", r"recoil_[^ ]*/spring --write-dir"],
+                          stdout=subprocess.DEVNULL).returncode == 0
+
+
+def refuse_second_copy():
+    if bar_is_open():
+        sys.exit("BAR is already running. Quit it first, two copies don't fit in memory.")
+
+
+def run_engine(version, setup, *args):
+    with open(HOME / "console.log", "w") as log:
+        code = subprocess.call([str(engine_dir(version) / "spring"), "--write-dir", str(HOME), "--isolation", *args],
+                               cwd=HOME, env={**os.environ, **setup["env_variables"]}, stdout=log, stderr=log)
+    if code:
+        print(f"The log is {HOME / 'infolog.txt'}")
+        print(ENDINGS.get(code, f"BAR crashed (code {code})."))
+    return code
+
+
+def play(_args=None):
+    refuse_second_copy()
+    version, setup = prepare()
+    print("Starting BAR")
+    return run_engine(version, setup, *setup["launch"]["start_args"])
+
+
+# --- LAN -------------------------------------------------------------------
+
+def ask(question, default=""):
+    answer = input(f"{question} [{default}]: " if default else f"{question}: ").strip()
+    return answer or default
+
+
+def ask_number(question, default="", lowest=0, highest=99):
+    while True:
+        answer = ask(question, default)
+        if answer.isdigit() and lowest <= int(answer) <= highest:
+            return int(answer)
+        print(f"Type a number from {lowest} to {highest}.")
+
+
+def numbers(text):
+    return [int(n) for n in text.split(",")]
+
+
+def clean_name(name):
+    """The engine matches names exactly and reads them from a URL, so keep them simple."""
+    return re.sub(r"[^A-Za-z0-9_\[\]]", "_", name.strip())
+
+
+def pick_map(maps, wanted):
+    while True:
+        hits = [m for m in maps if m.lower() == wanted.lower()] or [m for m in maps if wanted.lower() in m.lower()]
+        if len(hits) == 1:
+            return hits[0]
+        for name in sorted(hits)[:20]:
+            print(f"   {name}  ({maps[name][0] or '?'} players)")
+        wanted = ask("Several maps match, type more of the name" if hits else "No such map, try another name")
+
+
+def lan_ip():
+    for n in range(10):
+        found = subprocess.run(["ipconfig", "getifaddr", f"en{n}"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+        if found.returncode == 0:
+            return found.stdout.strip()
+    sys.exit("This Mac is not connected to a network. If it is, pass its address with --ip.")
+
+
+def tdf(name, body, depth=0):
+    """Write a dict in the engine's start script format."""
+    pad = "\t" * depth
+    lines = [f"{pad}[{name}]", pad + "{"]
+    for key, value in body.items():
+        lines.append(tdf(key, value, depth + 1) if isinstance(value, dict) else f"{pad}\t{key} = {value};")
+    return "\n".join(lines + [pad + "}"])
+
+
+def start_script(game, map_name, zone_data, teams, bots, ip):
+    """teams is a list of player names per side, bots the number of AIs per side. teams[0][0] hosts."""
+    script = {
+        "GameType": game, "MapName": map_name, "StartPosType": 2, "GameStartDelay": 5,
+        "IsHost": 1, "HostIP": ip, "HostPort": PORT, "MyPlayerName": teams[0][0],
+        # The game reads the exact zones from here, the rects below are the engine's rough version.
+        "MODOPTIONS": {"mapmetadata_startboxes_set": zone_data} if zone_data else {},
+    }
+    zones = start_zones(zone_data, len(teams))
+    players = ais = count = 0
+    for side, names in enumerate(teams):
+        script[f"ALLYTEAM{side}"] = {"NumAllies": 0, **(zones[side] if zones and side < len(zones) else {})}
+        for name in names + [None] * bots[side]:
+            leader = players if name else 0
+            script[f"TEAM{count}"] = {"TeamLeader": leader, "AllyTeam": side, "Side": "Armada", "Handicap": 0,
+                                      "RgbColor": COLORS[count % len(COLORS)]}
+            if name:
+                script[f"PLAYER{players}"] = {"Name": name, "Team": count, "Spectator": 0, "IsFromDemo": 0}
+                players += 1
+            else:
+                script[f"AI{ais}"] = {"Name": f"BARbarian_{ais + 1}", "ShortName": "BARb", "Version": "stable",
+                                      "Team": count, "Host": 0, "IsFromDemo": 0}
+                ais += 1
+            count += 1
+    return tdf("GAME", script) + "\n"
+
+
+WINDOWS_JOIN = r"""@echo off
+title Join BAR LAN game
+set "ENGINE=recoil_@VERSION@"
+set "GAME=@GAME@"
+set "MAP=@MAP@"
+set "DATA="
+if exist "%LOCALAPPDATA%\Programs\Beyond-All-Reason\data\engine" set "DATA=%LOCALAPPDATA%\Programs\Beyond-All-Reason\data"
+if not defined DATA if exist "%ProgramFiles%\Beyond-All-Reason\data\engine" set "DATA=%ProgramFiles%\Beyond-All-Reason\data"
+if not defined DATA set /p "DATA=Can't find BAR. Paste the path of its data folder: "
+if not exist "%DATA%\engine\%ENGINE%\spring.exe" goto :noengine
+
+echo Who are you?
+@CHOICES@
+set "PICK="
+set /p "PICK=Type your number: "
+set "NAME="
+@PICKS@
+if not defined NAME goto :noname
+
+set "PRD_HTTP_SEARCH_URL=@SEARCH@"
+set "PRD_RAPID_USE_STREAMER=false"
+set "PRD_RAPID_REPO_MASTER=@MASTER@"
+echo Getting the map and game version for this match...
+"%DATA%\engine\%ENGINE%\pr-downloader.exe" --filesystem-writepath "%DATA%" --download-game "%GAME%" --download-map "%MAP%" >nul 2>&1
+echo Joining @IP@ as %NAME%
+start "" /D "%DATA%" "%DATA%\engine\%ENGINE%\spring.exe" --isolation --write-dir "%DATA%" "spring://%NAME%@@IP@:@PORT@"
+exit /b 0
+
+:noengine
+echo BAR is missing engine @VERSION@ in "%DATA%\engine".
+echo Start BAR normally once so it updates, close it, then run this again.
+pause
+exit /b 1
+
+:noname
+echo That was not one of the numbers. Run this again.
+pause
+exit /b 1
+"""
+
+LINUX_JOIN = r"""#!/bin/bash
+# Join a BAR LAN game with the official Linux version (AppImage or Flatpak).
+ENGINE=recoil_@VERSION@
+FLATPAK="$HOME/.var/app/info.beyondallreason.bar/.local/state/Beyond All Reason"
+for DATA in "$BAR_DATA" "${XDG_STATE_HOME:-$HOME/.local/state}/Beyond All Reason" "$HOME/Documents/Beyond All Reason" "$FLATPAK"; do
+	[ -x "$DATA/engine/$ENGINE/spring" ] && break
+done
+if [ ! -x "$DATA/engine/$ENGINE/spring" ]; then
+	echo "Can't find BAR with engine @VERSION@."
+	echo "Start BAR normally once so it updates, close it, then run this again."
+	echo "If BAR is somewhere unusual: BAR_DATA=/path/to/its/data bash $0"
+	exit 1
+fi
+
+echo "Who are you?"
+select NAME in @NAMES@; do [ -n "$NAME" ] && break; done
+[ -n "$NAME" ] || exit 1
+
+export PRD_HTTP_SEARCH_URL=@SEARCH@ PRD_RAPID_USE_STREAMER=false PRD_RAPID_REPO_MASTER=@MASTER@
+echo "Getting the map and game version for this match..."
+"$DATA/engine/$ENGINE/pr-downloader" --filesystem-writepath "$DATA" --download-game @QGAME@ --download-map @QMAP@ >/dev/null 2>&1
+RUN=()
+[ "$DATA" = "$FLATPAK" ] && RUN=(flatpak run --command=env info.beyondallreason.bar)
+echo "Joining @IP@ as $NAME"
+cd "$DATA" && exec "${RUN[@]}" "$DATA/engine/$ENGINE/spring" --isolation --write-dir "$DATA" "spring://$NAME@@IP@:@PORT@"
+"""
+
+
+def write_join_files(folder, version, setup, game, map_name, friends, ip):
+    env = setup["env_variables"]
+    values = {
+        "VERSION": version, "GAME": game, "MAP": map_name, "IP": ip, "PORT": str(PORT),
+        "QGAME": shlex.quote(game), "QMAP": shlex.quote(map_name), "NAMES": " ".join(shlex.quote(f) for f in friends),
+        "SEARCH": env["PRD_HTTP_SEARCH_URL"], "MASTER": env["PRD_RAPID_REPO_MASTER"],
+        "CHOICES": "\n".join(f"echo   {n}. {name}" for n, name in enumerate(friends, 1)),
+        "PICKS": "\n".join(f'if "%PICK%"=="{n}" set "NAME={name}"' for n, name in enumerate(friends, 1)),
+    }
+    fill = lambda text: re.sub(r"@([A-Z]+)@", lambda m: values[m[1]], text)
+    match = {"version": version, "game": game, "map": map_name, "ip": ip, "friends": friends}
+    folder.mkdir(exist_ok=True)
+    (folder / "join-windows.bat").write_bytes(fill(WINDOWS_JOIN).replace("\n", "\r\n").encode())
+    (folder / "join-linux.sh").write_text(fill(LINUX_JOIN))
+    (folder / "join-mac.barmatch").write_text(json.dumps(match, indent=2))
+
+
+def host(args):
+    if not args.prepare_only:
+        refuse_second_copy()
+    version, setup = prepare(hosting=True)
+    maps, game = official_maps(), rapid("byar:test")[1]
+    names = lambda text: [clean_name(n) for n in text.split(",") if n.strip()]
+
+    if args.team:
+        teams = [names(t) for t in args.team]
+    else:
+        print("\nEveryone gets a name here. It does not have to be their BAR account.")
+        me = clean_name(ask("Your name", "Host"))
+        allies = names(ask("Your teammates, separated by commas (empty for none)"))
+        teams = [[me] + allies, names(ask("Opponents, separated by commas (empty to play against AI)"))]
+    if not teams or not teams[0]:
+        sys.exit("The first team needs at least you in it.")
+    everyone = [n for t in teams for n in t]
+    if len(set(everyone)) != len(everyone):
+        sys.exit("Two players have the same name.")
+    if args.bots is not None:
+        bots = args.bots
+    else:
+        bots = [0, ask_number("How many AI opponents", "0" if teams[1:] and teams[1] else "1")]
+    sides = max(len(teams), len(bots))
+    teams += [[] for _ in range(sides - len(teams))]
+    bots += [0] * (sides - len(bots))
+    if any(not t and not b for t, b in zip(teams, bots)):
+        sys.exit("Every team needs at least one player or AI.")
+    map_name = pick_map(maps, args.map or ask("Map, or part of its name", "Supreme Isthmus"))
+
+    print(f"Getting {map_name}")
+    if not download(version, setup, maps=[map_name]):
+        print("Could not reach the map server. That's fine if you have played this map before.")
+
+    ip, folder = args.ip or lan_ip(), HOME / "lan"
+    write_join_files(folder, version, setup, game, map_name, everyone[1:], ip)
+    script = folder / "host.txt"
+    script.write_text(start_script(game, map_name, maps[map_name][1], teams, bots, ip))
+
+    print(f"\n{map_name}, hosted on {ip}:{PORT}")
+    if everyone[1:]:
+        print(f"Send each friend the file for their system from\n   {folder}\n"
+              "   Windows  double-click join-windows.bat\n"
+              "   Linux    bash join-linux.sh\n"
+              "   Mac      double-click join-mac.barmatch (needs the BAR app for Mac)\n"
+              "If macOS asks whether 'spring' may accept incoming connections, click Allow.")
+        print("Press Ready only when all friends are in: the match starts as soon as everyone who has\n"
+              "joined by then is ready. Whoever is late or drops out can run the join file again.\n")
+    if args.prepare_only:
+        return 0
+    if everyone[1:]:
+        subprocess.run(["open", str(folder)])
+    return run_engine(version, setup, str(script))
+
+
+def join(args):
+    """Join a LAN match with the .barmatch file from the host."""
+    refuse_second_copy()
+    try:
+        match = json.loads(args.match.read_text())
+        ip, friends, wanted = ipaddress.ip_address(match["ip"]), match["friends"], match["version"]
+        game, map_name = match["game"], match["map"]
+        if not re.fullmatch(r"[\w.]+", wanted):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit(f"{args.match} is not a BAR match file.")
+    name = args.name
+    if not name:
+        print("Who are you?\n" + "\n".join(f"  {n}  {friend}" for n, friend in enumerate(friends, 1)))
+        name = friends[ask_number("Type your number", lowest=1, highest=len(friends)) - 1]
+    version, setup = prepare(wanted)
+    if version != wanted:
+        sys.exit(f"The host plays on engine {wanted}, and there is no Mac build of it.")
+    print("Getting the map and game version for this match")
+    download(version, setup, [game], [map_name])
+    print(f"Joining {ip} as {name}")
+    return run_engine(version, setup, f"spring://{clean_name(name)}@{ip}:{PORT}")
+
+
+def status(_args=None):
+    HOME.mkdir(parents=True, exist_ok=True)
+    _config, setup = launcher_config()
+    live = setup["launch"]["engine"][len("recoil_"):]
+    print(f"BAR's live engine    {live}")
+    print(f"Installed engines    {', '.join(installed_engines()) or 'none'}")
+    if live not in installed_engines():
+        print(f"Mac build of {live}  {'available, run: bar play' if find_build(live) else 'not published yet'}")
+    if (HOME / "packages").exists():
+        print(f"Game                 {rapid('byar:test')[1]}\nLobby                {rapid('byar-chobby:test')[1]}")
+    print(f"Installed in         {HOME}")
+
+
+def menu(_args=None):
+    print("Beyond All Reason\n\n  1  Play (BAR's lobby)\n  2  Host a LAN game\n  3  Status\n")
+    return main([["play", "host", "status"][ask_number("Choose", "1", 1, 3) - 1]])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="bar", description=__doc__, usage="bar [command] [options]")
+    parser.set_defaults(run=menu)
+    sub = parser.add_subparsers(title="commands", metavar="", prog="bar")
+    sub.add_parser("play", help="update the game and open BAR's lobby").set_defaults(run=play)
+    p = sub.add_parser("host", help="host a LAN game and write join files for your friends")
+    p.add_argument("--team", action="append", metavar="A,B", help="players on one side, you first; repeat per side")
+    p.add_argument("--bots", metavar="N,N", type=numbers, help="number of AI players per side")
+    p.add_argument("--map", help="map name or part of it")
+    p.add_argument("--ip", help="this Mac's address in the network, if the detected one is wrong")
+    p.add_argument("--prepare-only", action="store_true", help="download and write the join files, don't start")
+    p.set_defaults(run=host)
+    p = sub.add_parser("join", help="join a LAN game with the .barmatch file from the host")
+    p.add_argument("match", type=Path, metavar="FILE")
+    p.add_argument("--name", help="your name in the match")
+    p.set_defaults(run=join)
+    sub.add_parser("status", help="installed versions next to what BAR runs live").set_defaults(run=status)
+    args = parser.parse_args(argv)
+    update_self()
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nCancelled.")
