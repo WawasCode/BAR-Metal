@@ -20,6 +20,7 @@ import tempfile
 import time
 import zlib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HOME = Path(os.environ.get("BAR_HOME") or Path.home() / "Library/Application Support/BAR-Metal")
 PORT = 8452  # the engine's default
@@ -34,6 +35,8 @@ TESTED_BUILD = {
     "sha256": "5d86efaff2b136722c51398f59c2537a7dd11ea71fef33cff66aa720882a3e8a",
     "sources": ["https://jj.darkstars.co.uk/engines/recoil_2026.09.03_arm64-macos.7z"],
 }
+# BAR's own list of game versions. The config names a faster copy, but some Macs get a web page from that one.
+ORIGINAL_LIST = "https://repos.beyondallreason.dev/repos.gz"
 # The Mac app gets the newest version of this script here. mac-app/publish puts it there.
 UPDATE_URL = "https://github.com/WawasCode/BAR-Metal/releases/latest/download/bar"
 # p7zip and macOS's bsdtar both unpack the engine's ARM64 binaries corrupted, so use 7-Zip itself.
@@ -220,13 +223,37 @@ def ensure_engine(live):
 
 
 def download(version, setup, games=(), maps=()):
-    """Fetch games and maps with BAR's downloader. Skips what is already there."""
+    """Fetch games and maps. If that fails, try BAR's original server, and stay with it until BAR is closed."""
+    env = setup["env_variables"]
+    usual = env["PRD_RAPID_REPO_MASTER"]
+    if run_downloader(version, setup, games, maps):
+        if usual != ORIGINAL_LIST:
+            forget_lists(ORIGINAL_LIST)
+        return True
+    if usual == ORIGINAL_LIST:
+        return False
+    env["PRD_RAPID_REPO_MASTER"] = ORIGINAL_LIST
+    if run_downloader(version, setup, games, maps, "a"):
+        print("Used BAR's other download server")
+        forget_lists(usual)
+        return True
+    env["PRD_RAPID_REPO_MASTER"] = usual
+    return False
+
+
+def forget_lists(server):
+    """Delete the version lists from a server that isn't in use, or the engine might pick an old version there."""
+    shutil.rmtree(HOME / "rapid" / urlsplit(server).netloc.replace(":", "-"), ignore_errors=True)
+
+
+def run_downloader(version, setup, games, maps, log_mode="w"):
+    """Run BAR's downloader. It skips what is already there."""
     cmd = [str(engine_dir(version) / "pr-downloader"), "--filesystem-writepath", str(HOME)]
     for game in games:
         cmd += ["--download-game", game]
     for name in maps:
         cmd += ["--download-map", name]
-    with open(HOME / "download.log", "w") as log, \
+    with open(HOME / "download.log", log_mode) as log, \
          subprocess.Popen(cmd, env={**os.environ, **setup["env_variables"]}, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, errors="replace") as process:
         try:
@@ -283,10 +310,13 @@ def prepare(version=None, hosting=False):
 def rapid(tag):
     """Look up a rapid tag like 'byar:test'. Returns (package hash, full name)."""
     for index in HOME.glob(f"rapid/*/{tag.split(':')[0]}/versions.gz"):
-        for line in gzip.open(index, "rt"):
-            fields = line.rstrip("\n").split(",")
-            if fields[0] == tag:
-                return fields[1], fields[3]
+        try:
+            for line in gzip.open(index, "rt"):
+                fields = line.rstrip("\n").split(",")
+                if fields[0] == tag:
+                    return fields[1], fields[3]
+        except (OSError, EOFError):  # a web page instead of a list
+            continue
     sys.exit(f"{tag} is not installed. Run 'bar play' once while online.")
 
 
